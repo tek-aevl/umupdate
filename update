@@ -638,6 +638,8 @@ sleep $ss
 update_packages
 sleep $ss
 update_rpi_firmware
+sleep $ss 
+run_kernel_check
 sleep $ss
 run_fortune_cowsay
 sleep $sl
@@ -646,8 +648,6 @@ sleep $ss
 run_pihole_tasks
 sleep $ss
 handle_uptime_and_speedtest
-sleep $ss 
-run_kernel_check
 sleep $ss 
 close_out_script
 sleep $sl
