@@ -1,0 +1,480 @@
+#!/usr/bin/env bash
+# ══════════════════════════════════════════════════════════════════════
+#  netscope  ·  nload × bmon, in pure bash
+#
+#  • bmon-style interface overview with live rates + sparklines
+#  • nload-style big gradient RX / TX graphs for the selected interface
+#  • Cur / Avg / Min / Max, totals, packets/s, link speed + utilisation
+#  • bits <-> bytes, auto or fixed scale, pause, loopback toggle
+#
+#  Needs: bash 5+, Linux (/proc/net/dev), a UTF-8 256-colour terminal.
+#  Zero external commands in the hot loop (only builtins).
+# ══════════════════════════════════════════════════════════════════════
+
+(( BASH_VERSINFO[0] >= 5 )) || { echo "netscope: bash 5+ required" >&2; exit 1; }
+[[ -r /proc/net/dev ]]      || { echo "netscope: Linux (/proc/net/dev) required" >&2; exit 1; }
+[[ -t 0 && -t 1 ]]          || { echo "netscope: run me in an interactive terminal" >&2; exit 1; }
+
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+  *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) ;;
+  *) export LC_ALL=C.UTF-8 ;;
+esac
+
+usage() {
+cat <<'EOF'
+netscope — nload × bmon for your terminal
+
+Usage: netscope [-i IFACE] [-t SECONDS] [-b] [-l] [-h]
+  -i IFACE   start on this interface
+  -t SECS    refresh interval, 0.1–10 (default 1)
+  -b         start in bytes instead of bits
+  -l         include loopback
+  -h         show this help
+
+Keys
+  ← → ↑ ↓ / Tab / j k   select interface
+  u                     toggle bits / bytes
+  p  or  space          pause / resume
+  + / -                 fixed graph scale: zoom in / out
+  a                     back to auto scale
+  r                     reset min / max / avg
+  l                     show / hide loopback
+  q                     quit
+EOF
+}
+
+# ─── settings ────────────────────────────────────────────────────────
+UNIT=0          # 0 = bits, 1 = bytes
+INT_MS=1000
+PAUSED=0
+SHOW_LO=0
+MANUAL=0        # 0 = auto scale, otherwise fixed scale in bytes/s
+MAXH=1024       # history ring size per interface/direction
+SEL=""
+TARG="1"
+
+while getopts ":i:t:blh" o; do
+  case $o in
+    i) SEL=$OPTARG ;;
+    t) TARG=$OPTARG ;;
+    b) UNIT=1 ;;
+    l) SHOW_LO=1 ;;
+    h) usage; exit 0 ;;
+    *) usage >&2; exit 1 ;;
+  esac
+done
+
+if [[ $TARG =~ ^([0-9]+)(\.([0-9]+))?$ ]]; then
+  _f="${BASH_REMATCH[3]}000"; _f=${_f:0:3}
+  INT_MS=$(( 10#${BASH_REMATCH[1]} * 1000 + 10#$_f ))
+  (( INT_MS < 100 ))   && INT_MS=100
+  (( INT_MS > 10000 )) && INT_MS=10000
+else
+  echo "netscope: bad interval '$TARG'" >&2; exit 1
+fi
+
+# ─── palette & glyphs ────────────────────────────────────────────────
+ESC=$'\e'; NL=$'\n'
+RST=$'\e[0m'; BOLD=$'\e[1m'; NOBOLD=$'\e[22m'; BGSEL=$'\e[48;5;236m'
+FG=(); for ((i=0; i<256; i++)); do FG[i]=$'\e[38;5;'$i'm'; done
+BC=${FG[238]}                                   # border colour
+
+GRAD=(51 45 39 33 63 99 135 171)                # logo gradient
+PAL_rx=(23 29 35 41 47 83 119 155 191 227)      # teal → green → yellow
+PAL_tx=(54 91 128 165 201 207 213 219 225 231)  # purple → magenta → white
+BLK=("" ▁ ▂ ▃ ▄ ▅ ▆ ▇ █)
+SPK=(▁ ▂ ▃ ▄ ▅ ▆ ▇ █)
+U_BITS=(bit/s Kbit/s Mbit/s Gbit/s Tbit/s)
+U_BYTES=(B/s KiB/s MiB/s GiB/s TiB/s)
+U_TOT=(B KiB MiB GiB TiB PiB)
+
+# ─── state ───────────────────────────────────────────────────────────
+declare -A HIST CUR SUM MN MX PPS PREV PREVP N CNT IDX PRESENT IPS
+declare -a IFACES=() VIS=()
+SELI=0; LTOP=0; LAST_T=0; SKIP=0; TICK=0
+CLEAR=1; RESIZED=0; SC_ACC=0; SC_LAST=1000
+H=24; W=80; GW=70; HL=""; RB=""
+HOST=${HOSTNAME:-host}
+F=""; OUT=""; NICE=0; SP=""; ITEM=""
+
+# ─── formatting helpers ──────────────────────────────────────────────
+# fmt_dv: format a value that is ALREADY in display units (bits or bytes /s)
+fmt_dv() {
+  local x=$(( $1 * 100 )) i=0 base=1000 ub=U_BITS
+  (( UNIT )) && { base=1024; ub=U_BYTES; }
+  local -n u=$ub
+  while (( x >= base * 100 && i < 4 )); do x=$(( x / base )); (( i++ )); done
+  printf -v OUT '%d.%02d %s' $(( x / 100 )) $(( x % 100 )) "${u[i]}"
+}
+# fmt_rate: bytes/s -> display units
+fmt_rate() { local v=$1; (( UNIT )) || v=$(( v * 8 )); fmt_dv "$v"; }
+fmt_total() {
+  local x=$(( $1 * 100 )) i=0
+  while (( x >= 102400 && i < 5 )); do x=$(( x / 1024 )); (( i++ )); done
+  printf -v OUT '%d.%02d %s' $(( x / 100 )) $(( x % 100 )) "${U_TOT[i]}"
+}
+fmt_cnt() {
+  local v=$1
+  if   (( v >= 1000000 )); then printf -v OUT '%d.%dM' $(( v/1000000 )) $(( v%1000000/100000 ))
+  elif (( v >= 1000 ));    then printf -v OUT '%d.%dk' $(( v/1000 )) $(( v%1000/100 ))
+  else OUT=$v; fi
+}
+# nice: round up to a "pretty" axis maximum (1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10 × 10^n)
+nice() {
+  local v=$1 p=1 m t
+  while (( p * 10 <= v )); do p=$(( p * 10 )); done
+  for m in 10 12 15 20 25 30 40 50 60 80 100; do
+    t=$(( m * p / 10 ))
+    (( t >= v )) && { NICE=$t; return; }
+  done
+  NICE=$(( 10 * p ))
+}
+# item LABEL COLOR VALUE WIDTH  ->  ITEM
+item() { local pad; printf -v pad '%-*s' "$4" "$3"; ITEM="${FG[244]}$1 ${2}${pad}${RST} "; }
+
+# sparkline of the last LEN samples → SP
+spark() {
+  local nm=$1 d=$2 len=$3 n=${N[$1]} st k v mx=1000
+  local -a vs=()
+  st=$(( n - len )); (( st < 0 )) && st=0
+  for ((k=st; k<n; k++)); do
+    v=${HIST["$nm:$d:$((k % MAXH))"]}; vs+=("$v"); (( v > mx )) && mx=$v
+  done
+  printf -v SP '%*s' $(( len - ${#vs[@]} )) ''
+  for v in "${vs[@]}"; do SP+=${SPK[v*7/mx]}; done
+}
+
+# ─── data collection ─────────────────────────────────────────────────
+build_vis() {
+  local n i found=-1
+  VIS=()
+  for n in "${IFACES[@]}"; do
+    [[ -n ${PRESENT[$n]+x} ]] || continue
+    [[ $n == lo && $SHOW_LO -eq 0 ]] && continue
+    VIS+=("$n")
+  done
+  if (( ${#VIS[@]} == 0 )); then
+    for n in "${IFACES[@]}"; do [[ -n ${PRESENT[$n]+x} ]] && VIS+=("$n"); done
+  fi
+  for i in "${!VIS[@]}"; do [[ ${VIS[i]} == "$SEL" ]] && found=$i; done
+  if (( found < 0 )); then SELI=0; SEL=${VIS[0]:-}; else SELI=$found; fi
+}
+
+sample() {
+  local name rx rxp tx txp now dt d cur curp pv pvp r p k n mn s
+  now=${EPOCHREALTIME/[.,]/}
+  dt=$(( now - LAST_T )); (( dt < 1 )) && dt=1
+  PRESENT=()
+  while IFS=' :' read -r name rx rxp _ _ _ _ _ _ tx txp _; do
+    [[ $rx =~ ^[0-9]+$ ]] || continue
+    if [[ -z ${IDX[$name]+x} ]]; then
+      IDX[$name]=${#IFACES[@]}; IFACES+=("$name"); N[$name]=0; CNT[$name]=0
+      for d in rx tx; do
+        SUM["$name:$d"]=0; MN["$name:$d"]=-1; MX["$name:$d"]=0
+        CUR["$name:$d"]=0; PPS["$name:$d"]=0
+      done
+    fi
+    PRESENT[$name]=1
+    if (( ! SKIP )) && [[ -n ${PREV["$name:rx"]+x} ]]; then
+      n=${N[$name]}; k=$(( n % MAXH ))
+      for d in rx tx; do
+        if [[ $d == rx ]]; then cur=$rx; curp=$rxp; else cur=$tx; curp=$txp; fi
+        pv=${PREV["$name:$d"]}; pvp=${PREVP["$name:$d"]}
+        r=$(( (cur - pv)   * 1000000 / dt )); (( r < 0 )) && r=0
+        p=$(( (curp - pvp) * 1000000 / dt )); (( p < 0 )) && p=0
+        HIST["$name:$d:$k"]=$r; CUR["$name:$d"]=$r; PPS["$name:$d"]=$p
+        s=${SUM["$name:$d"]}; SUM["$name:$d"]=$(( s + r ))
+        mn=${MN["$name:$d"]}; (( mn < 0 || r < mn )) && MN["$name:$d"]=$r
+        s=${MX["$name:$d"]};  (( r > s )) && MX["$name:$d"]=$r
+      done
+      N[$name]=$(( n + 1 )); CNT[$name]=$(( ${CNT[$name]} + 1 ))
+    fi
+    PREV["$name:rx"]=$rx;   PREV["$name:tx"]=$tx
+    PREVP["$name:rx"]=$rxp; PREVP["$name:tx"]=$txp
+  done < /proc/net/dev
+  LAST_T=$now; SKIP=0
+  build_vis
+}
+
+reset_stats() {
+  local n d
+  for n in "${IFACES[@]}"; do
+    CNT[$n]=0
+    for d in rx tx; do SUM["$n:$d"]=0; MN["$n:$d"]=-1; MX["$n:$d"]=0; done
+  done
+}
+
+refresh_ips() {
+  command -v ip >/dev/null 2>&1 || return 0
+  local line n
+  IPS=()
+  while read -r line; do
+    [[ $line =~ ^[0-9]+:\ +([^ ]+)\ +inet\ +([0-9.]+) ]] || continue
+    n=${BASH_REMATCH[1]%%@*}
+    [[ -z ${IPS[$n]+x} ]] && IPS[$n]=${BASH_REMATCH[2]}
+  done < <(ip -4 -o addr show 2>/dev/null)
+}
+
+# ─── drawing ─────────────────────────────────────────────────────────
+panel() {
+  local nm=$1 d=$2 icon label chc sc mx v c k r lv ci line total st n mult fl lab
+  local cnt sum cur mn mxx avg ip spd ls ut fill b1 b2 ucol S1 S2 sp=""
+  local -n PAL="PAL_$d"
+  local -a vals=() lvl=()
+
+  if [[ $d == rx ]]; then icon="▼"; label="Download"; chc=${FG[84]}
+  else                    icon="▲"; label="Upload";   chc=${FG[207]}; fi
+
+  # collect the visible window of samples
+  n=${N[$nm]}; st=$(( n - GW )); mx=0
+  for ((c=0; c<GW; c++)); do
+    k=$(( st + c ))
+    if (( k < 0 )); then vals[c]=-1
+    else v=${HIST["$nm:$d:$((k % MAXH))"]}; vals[c]=$v; (( v > mx )) && mx=$v; fi
+  done
+
+  # scale
+  mult=8; (( UNIT )) && mult=1
+  if (( MANUAL )); then
+    sc=$MANUAL; fl="fixed"; fmt_rate "$sc"
+  else
+    v=$(( mx * mult )); (( v < 1000 * mult )) && v=$(( 1000 * mult ))
+    nice "$v"; sc=$(( NICE / mult )); (( sc < 1 )) && sc=1; fl="auto"; fmt_dv "$NICE"
+  fi
+  lab=" ${fl} ${OUT} "
+  (( sc > SC_ACC )) && SC_ACC=$sc
+
+  total=$(( GH * 8 ))
+  for ((c=0; c<GW; c++)); do
+    v=${vals[c]}
+    if (( v < 0 )); then lvl[c]=-1
+    else lv=$(( v * total / sc )); (( lv > total )) && lv=$total; lvl[c]=$lv; fi
+  done
+
+  # top border + title
+  ip=${IPS[$nm]-}
+  F+="${BC}╭${HL}╮${RST}${ESC}[3G ${chc}${BOLD}${icon} ${label}${RST} ${FG[240]}·${RST} ${FG[255]}${nm}${RST}"
+  [[ -n $ip ]] && F+=" ${FG[240]}·${RST} ${FG[250]}${ip}${RST}"
+  F+=" "
+  F+="${ESC}[$(( W - 1 - ${#lab} ))G${FG[244]}${lab}${RST}${NL}"
+
+  # graph
+  for ((r=GH-1; r>=0; r--)); do
+    ci=$(( GH > 1 ? r * (${#PAL[@]} - 1) / (GH - 1) : 0 ))
+    line="${FG[${PAL[ci]}]}"
+    for ((c=0; c<GW; c++)); do
+      lv=${lvl[c]}
+      if (( lv < 0 )); then line+=" "; continue; fi
+      lv=$(( lv - r * 8 )); (( lv > 8 )) && lv=8
+      if (( lv <= 0 )); then
+        if (( r == 0 )); then line+="▁"; else line+=" "; fi
+      else
+        line+=${BLK[lv]}
+      fi
+    done
+    F+="${BC}│${RST} ${line}${RST}${RB}${BC}│${RST}${NL}"
+  done
+
+  # stats
+  cnt=${CNT[$nm]}; sum=${SUM["$nm:$d"]}; cur=${CUR["$nm:$d"]}
+  mn=${MN["$nm:$d"]}; mxx=${MX["$nm:$d"]}
+  avg=$(( cnt > 0 ? sum / cnt : 0 )); (( mn < 0 )) && mn=0
+
+  S1=""
+  fmt_rate "$cur"; item Cur "${chc}${BOLD}" "$OUT" 13; S1+=$ITEM
+  fmt_rate "$avg"; item Avg "${FG[252]}"    "$OUT" 13; S1+=$ITEM
+  fmt_rate "$mn";  item Min "${FG[252]}"    "$OUT" 13; S1+=$ITEM
+  fmt_rate "$mxx"; item Max "${FG[252]}"    "$OUT" 13; S1+=$ITEM
+  F+="${BC}│${RST} ${S1}${RST}${RB}${BC}│${RST}${NL}"
+
+  S2=""
+  fmt_total "${PREV["$nm:$d"]}";  item Ttl "${FG[252]}" "$OUT"   11; S2+=$ITEM
+  fmt_cnt "${PPS["$nm:$d"]}";     item Pkt "${FG[252]}" "$OUT/s"  9; S2+=$ITEM
+  spd=""
+  { read -r spd < "/sys/class/net/$nm/speed"; } 2>/dev/null
+  if [[ $spd =~ ^[0-9]+$ ]] && (( spd > 0 )); then
+    if (( spd >= 1000 && spd % 1000 == 0 )); then ls="$(( spd / 1000 )) Gbit/s"; else ls="$spd Mbit/s"; fi
+    item Link "${FG[252]}" "$ls" 10; S2+=$ITEM
+    ut=$(( cur * 8 / (spd * 1000) ))                 # tenths of a percent
+    fill=$(( ut * 12 / 1000 )); (( ut > 0 && fill == 0 )) && fill=1; (( fill > 12 )) && fill=12
+    printf -v b1 '%*s' "$fill" '';        b1=${b1// /▰}
+    printf -v b2 '%*s' $(( 12 - fill )) ''; b2=${b2// /▱}
+    if   (( ut < 500 )); then ucol=${FG[84]}; elif (( ut < 800 )); then ucol=${FG[220]}; else ucol=${FG[196]}; fi
+    S2+="${FG[244]}Util ${ucol}${b1}${FG[238]}${b2}${RST} ${FG[252]}$(( ut / 10 )).$(( ut % 10 ))%${RST}"
+  fi
+  F+="${BC}│${RST} ${S2}${RST}${RB}${BC}│${RST}${NL}"
+
+  F+="${BC}╰${HL}╯${RST}${NL}"
+}
+
+draw() {
+  local nv=${#VIS[@]} LR i j n st sc ts word=NETSCOPE title="" us live lc stp stc
+  local cell rxs txs srx stx line SPL
+
+  GW=$(( W - 4 )); (( GW > MAXH - 8 )) && GW=$(( MAXH - 8 ))
+  LR=$(( nv < 6 ? nv : 6 )); (( LR < 1 )) && LR=1
+  while :; do
+    GH=$(( (H - 12 - LR) / 2 ))
+    (( GH >= 3 || LR <= 1 )) && break
+    (( LR-- ))
+  done
+  (( GH > 18 )) && GH=18
+
+  F=""
+  if (( CLEAR )); then F=$'\e[2J'; CLEAR=0; fi
+  F+=$'\e[H'
+
+  if (( H < 17 || W < 64 || GH < 2 )); then
+    F+="${FG[196]}netscope: terminal too small (need at least 64x17)${RST}${ESC}[J"
+    printf '%s' "$F"; return
+  fi
+  if (( nv == 0 )); then
+    F+="${FG[214]}no interfaces found${RST}${ESC}[J"
+    printf '%s' "$F"; return
+  fi
+
+  SC_ACC=0
+
+  # ── header
+  printf -v ts '%(%H:%M:%S)T' -1
+  for ((i=0; i<8; i++)); do title+="${FG[${GRAD[i]}]}${word:i:1}"; done
+  us=bits; (( UNIT )) && us=bytes
+  if (( PAUSED )); then live="❚❚ PAUSED"; lc=${FG[214]}; else live="● LIVE"; lc=${FG[46]}; fi
+  stp="${us} · ${INT_MS}ms · ${ts} · ${live} "
+  stc="${FG[244]}${us} · ${INT_MS}ms · ${ts} · ${lc}${live}${RST} "
+  F+="${BOLD} ${FG[238]}▐${title}${FG[238]}▌${RST}  ${FG[244]}${HOST}${RST}${ESC}[$(( W - ${#stp} ))G${stc}${NL}"
+
+  # ── interface list (scrolls if there are many)
+  (( SELI < LTOP )) && LTOP=$SELI
+  (( SELI >= LTOP + LR )) && LTOP=$(( SELI - LR + 1 ))
+  (( LTOP > nv - LR )) && LTOP=$(( nv - LR ))
+  (( LTOP < 0 )) && LTOP=0
+  SPL=$(( (W - 56) / 2 )); (( SPL > 24 )) && SPL=24; (( SPL < 0 )) && SPL=0
+
+  F+="${BC}╭${HL}╮${RST}${ESC}[3G ${FG[255]}${BOLD}Interfaces ${RST}"
+  if (( nv > LR )); then
+    local cn=" $(( SELI + 1 ))/${nv} "
+    F+="${ESC}[$(( W - 1 - ${#cn} ))G${FG[244]}${cn}${RST}"
+  fi
+  F+="${NL}"
+
+  for ((j=LTOP; j<LTOP+LR && j<nv; j++)); do
+    n=${VIS[j]}; st=""
+    { read -r st < "/sys/class/net/$n/operstate"; } 2>/dev/null
+    case $st in up) sc=${FG[46]} ;; down) sc=${FG[196]} ;; *) sc=${FG[214]} ;; esac
+    fmt_rate "${CUR["$n:rx"]}"; printf -v rxs '%14s' "$OUT"
+    fmt_rate "${CUR["$n:tx"]}"; printf -v txs '%14s' "$OUT"
+    spark "$n" rx "$SPL"; srx=$SP
+    spark "$n" tx "$SPL"; stx=$SP
+    printf -v cell '%-12s' "${n:0:12}"
+    if (( j == SELI )); then
+      line="${BGSEL}${FG[51]}${BOLD}▸ ${FG[255]}${cell}${NOBOLD} ${sc}● ${FG[84]}▼ ${FG[255]}${rxs} ${FG[84]}${srx} ${FG[207]}▲ ${FG[255]}${txs} ${FG[207]}${stx}${ESC}[K"
+    else
+      line="  ${FG[248]}${cell} ${sc}● ${FG[71]}▼ ${FG[250]}${rxs} ${FG[65]}${srx} ${FG[133]}▲ ${FG[250]}${txs} ${FG[96]}${stx}"
+    fi
+    F+="${BC}│${RST}${line}${RST}${RB}${BC}│${RST}${NL}"
+  done
+  F+="${BC}╰${HL}╯${RST}${NL}"
+
+  # ── big graphs for the selected interface
+  panel "$SEL" rx
+  panel "$SEL" tx
+  SC_LAST=$SC_ACC
+
+  # ── footer
+  F+=" ${FG[51]}←→${FG[244]} iface  ${FG[51]}u${FG[244]} units  ${FG[51]}p${FG[244]} pause  ${FG[51]}+/-${FG[244]} scale  ${FG[51]}a${FG[244]} auto  ${FG[51]}r${FG[244]} reset  ${FG[51]}l${FG[244]} loopback  ${FG[51]}q${FG[244]} quit${RST}${ESC}[J"
+
+  printf '%s' "$F"
+}
+
+# ─── input ───────────────────────────────────────────────────────────
+nav() {
+  local nv=${#VIS[@]}
+  (( nv )) || return 0
+  SELI=$(( (SELI + $1 + nv) % nv )); SEL=${VIS[SELI]}
+}
+
+zoom() {   # 1 = zoom in (smaller range), 2 = zoom out
+  (( MANUAL )) || MANUAL=$SC_LAST
+  if (( $1 == 1 )); then MANUAL=$(( MANUAL / 2 )); else MANUAL=$(( MANUAL * 2 )); fi
+  (( MANUAL < 125 )) && MANUAL=125
+}
+
+handle_key() {
+  local k=$1 seq=""
+  if [[ $k == $'\e' ]]; then IFS= read -rsn2 -t 0.03 seq; k="ESC$seq"; fi
+  case $k in
+    q|Q)                          exit 0 ;;
+    $'\t'|j|J|"ESC[C"|"ESC[B")    nav 1 ;;
+    k|K|"ESC[D"|"ESC[A"|"ESC[Z")  nav -1 ;;
+    u|U)                          UNIT=$(( 1 - UNIT )) ;;
+    p|P|" ")                      PAUSED=$(( 1 - PAUSED )); (( PAUSED )) || SKIP=1 ;;
+    l|L)                          SHOW_LO=$(( 1 - SHOW_LO )); build_vis ;;
+    "+"|"=")                      zoom 1 ;;
+    "-"|"_")                      zoom 2 ;;
+    a|A)                          MANUAL=0 ;;
+    r|R)                          reset_stats ;;
+    *)                            return 1 ;;
+  esac
+  return 0
+}
+
+# ─── terminal plumbing ───────────────────────────────────────────────
+get_size() {
+  local sz
+  sz=$(stty size 2>/dev/null </dev/tty)
+  read -r H W <<<"$sz"
+  [[ $H =~ ^[0-9]+$ && $W =~ ^[0-9]+$ ]] || { H=24; W=80; }
+  printf -v HL '%*s' $(( W - 2 )) ''; HL=${HL// /─}
+  RB="${ESC}[${W}G"
+}
+
+OLD_STTY=$(stty -g 2>/dev/null)
+cleanup() {
+  printf '\e[?7h\e[?25h\e[?1049l\e[0m'
+  [[ -n $OLD_STTY ]] && stty "$OLD_STTY" 2>/dev/null
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+trap 'RESIZED=1' WINCH
+
+# ─── boot ────────────────────────────────────────────────────────────
+if [[ -z $SEL ]] && command -v ip >/dev/null 2>&1; then
+  while read -r _l; do
+    [[ $_l =~ dev\ ([^\ ]+) ]] && { SEL=${BASH_REMATCH[1]}; break; }
+  done < <(ip route show default 2>/dev/null)
+fi
+
+stty -echo 2>/dev/null
+printf '\e[?1049h\e[?25l\e[?7l\e[2J'
+get_size
+LAST_T=${EPOCHREALTIME/[.,]/}
+sample
+refresh_ips
+draw
+
+INT_US=$(( INT_MS * 1000 ))
+NEXT=$(( ${EPOCHREALTIME/[.,]/} + INT_US ))
+
+# ─── main loop: the read timeout doubles as our sleep ────────────────
+while :; do
+  if (( RESIZED )); then RESIZED=0; get_size; CLEAR=1; draw; fi
+
+  NOW=${EPOCHREALTIME/[.,]/}
+  rem=$(( NEXT - NOW ))
+
+  if (( rem <= 0 )); then
+    if (( ! PAUSED )); then
+      sample
+      (( ++TICK % 20 == 0 )) && refresh_ips
+    fi
+    NEXT=$(( NOW + INT_US ))
+    draw
+    continue
+  fi
+
+  printf -v t '%d.%06d' $(( rem / 1000000 )) $(( rem % 1000000 ))
+  if IFS= read -rsn1 -t "$t" key; then
+    handle_key "$key" && draw
+  fi
+done
