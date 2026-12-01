@@ -261,6 +261,42 @@ run_custom_scripts() {
     fi
 }
 
+apt_full_upgrade() {
+    echo -e "${CYAN}Checking for held-back packages...${NC}"
+    apt list --upgradable 2>/dev/null | tail -n +2
+
+    held=$(apt-mark showhold)
+    if [[ -n "$held" ]]; then
+        echo -e "${YELLOW}Manually held packages:${NC}"
+        echo "$held"
+    fi
+
+    # Simulate first so nothing gets removed unattended
+    sim=$(sudo apt full-upgrade -s 2>/dev/null)
+    installs=$(echo "$sim" | grep -c '^Inst')
+    removals=$(echo "$sim" | grep -c '^Remv')
+
+    if [[ "$installs" -eq 0 && "$removals" -eq 0 ]]; then
+        echo -e "${GREEN}Nothing left for full-upgrade.${NC}"
+        return
+    fi
+
+    echo "$sim" | grep -E '^(Inst|Remv)'
+
+    if [[ "$removals" -eq 0 ]]; then
+        echo -e "${GREEN}Running full-upgrade (no removals)...${NC}"
+        sudo apt full-upgrade -y
+    else
+        echo -e "${RED}full-upgrade would remove $removals package(s).${NC}"
+        read -t "$qdel" -p "Run full-upgrade anyway? (y/N) [Skips in '${qdel}'s]: " fu_resp
+        if [[ "$fu_resp" =~ ^[Yy]$ ]]; then
+            sudo apt full-upgrade -y
+        else
+            echo "Skipping full-upgrade."
+        fi
+    fi
+}
+
 update_packages() {
     update_command=""
     upgrade_command=""
