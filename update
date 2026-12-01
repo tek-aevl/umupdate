@@ -333,6 +333,7 @@ update_packages() {
     $upgrade_command
 
     if [[ "$PKG_MANAGER" == "apt" ]]; then
+        apt_full_upgrade
         sudo update-ca-certificates
         echo -e "${YELLOW}Autoremove${NC}"
         sudo apt autoremove -y
