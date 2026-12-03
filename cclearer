@@ -11,3 +11,46 @@ sync
 echo "[*] Dropping page cache + dentries + inodes"
 sudo sh -c "echo 3 > /proc/sys/vm/drop_caches"
 echo "[+] Done."
+#!/bin/bash
+# Check only physical interfaces that are currently up
+SECS=${1:-10}
+COUNTERS="rx_crc_errors rx_errors rx_dropped tx_errors tx_dropped"
+
+rd() { cat "$1" 2>/dev/null || echo 0; }
+
+# Main NICs: real hardware (has a device symlink) with link up
+NICS=()
+for p in /sys/class/net/*; do
+  i=${p##*/}
+  [ -e "$p/device" ] && [ "$(rd "$p/operstate")" = up ] && NICS+=("$i")
+done
+[ ${#NICS[@]} -eq 0 ] && { echo "no physical interfaces up"; exit 1; }
+
+declare -A data
+
+take_sample() {  # $1 = label for this sample (before/after)
+  local n=$1 i c
+  for i in "${NICS[@]}"; do
+    for c in $COUNTERS; do
+      data[$n.$i.$c]=$(rd /sys/class/net/$i/statistics/$c)
+    done
+    data[$n.$i.carrier_changes]=$(rd /sys/class/net/$i/carrier_changes)
+  done
+}
+
+take_sample before; sleep "$SECS"; take_sample after
+
+for i in "${NICS[@]}"; do
+  echo "== $i  $(rd /sys/class/net/$i/speed)Mb/s $(rd /sys/class/net/$i/duplex)"
+  for c in $COUNTERS carrier_changes; do
+    b=${data[before.$i.$c]}; a=${data[after.$i.$c]}
+    d=$((a - b))
+    if [ $d -gt 0 ]; then
+      echo "  RISING  $c +$d (total $a)"
+    elif [ $a -gt 0 ]; then
+      echo "  ok      $c (stable at $a, historical)"
+    else
+      echo "  ok      $c"
+    fi
+  done
+done
